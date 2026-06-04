@@ -1,0 +1,84 @@
+name: Build → Push ACR → Deploy to Azure App Service
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  REGISTRY:        ${{ secrets.ACR_LOGIN_SERVER }}       # e.g. sptdashboard.azurecr.io
+  IMAGE_NAME:      spt-dashboard
+  RESOURCE_GROUP:  spt-rg
+  APP_SERVICE_NAME: spt-dashboard-app
+
+jobs:
+  # ─────────────────────────────────────────────
+  # 1. LINT + TEST (optional but recommended)
+  # ─────────────────────────────────────────────
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Basic import check
+        run: python -c "import app; print('Import OK')"
+
+  # ─────────────────────────────────────────────
+  # 2. BUILD + PUSH DOCKER IMAGE TO ACR
+  # ─────────────────────────────────────────────
+  build-and-push:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to Azure Container Registry
+        uses: azure/docker-login@v1
+        with:
+          login-server: ${{ secrets.ACR_LOGIN_SERVER }}
+          username:     ${{ secrets.ACR_USERNAME }}
+          password:     ${{ secrets.ACR_PASSWORD }}
+
+      - name: Build and push Docker image
+        run: |
+          IMAGE_TAG=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          IMAGE_LATEST=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          docker build -t $IMAGE_TAG -t $IMAGE_LATEST .
+          docker push $IMAGE_TAG
+          docker push $IMAGE_LATEST
+
+  # ─────────────────────────────────────────────
+  # 3. DEPLOY TO AZURE APP SERVICE
+  # ─────────────────────────────────────────────
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Log in to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          # Generate with:
+          # az ad sp create-for-rbac --name "spt-dashboard-gh" \
+          #   --role contributor \
+          #   --scopes /subscriptions/<SUB_ID>/resourceGroups/spt-rg \
+          #   --sdk-auth
+
+      - name: Update App Service container image
+        uses: azure/webapps-deploy@v2
+        with:
+          app-name:    ${{ env.APP_SERVICE_NAME }}
+          images:      ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+
+      - name: Confirm deployment
+        run: |
+          echo "✅ Deployed image ${{ github.sha }} to ${{ env.APP_SERVICE_NAME }}"
